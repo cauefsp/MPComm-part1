@@ -26,7 +26,7 @@ def start_peers(peers, n_msgs):
     for peer_id, peer_ip in enumerate(peers):
         with grpc.insecure_channel(peer_ip + ':' + str(PEER_RPC_PORT)) as channel:
             request = MPComm_pb2.StartRequest(peer_id=peer_id, num_messages=n_msgs)
-            reply = MPComm_pb2_grpc.PeerStub(channel).Start(request)
+            reply = MPComm_pb2_grpc.PeerStub(channel).Start(request, wait_for_ready=True)
         print(reply.status)
 
 
