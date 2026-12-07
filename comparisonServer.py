@@ -5,6 +5,7 @@ import grpc
 
 import MPComm_pb2
 import MPComm_pb2_grpc
+from bank import format_cents
 from constMP import *
 
 
@@ -32,8 +33,10 @@ def start_peers(peers, n_msgs):
 
 def wait_for_logs_and_compare(received_logs, n_msgs):
     logs = [None] * N_PEERS
+    message_logs = [None] * N_PEERS
     for _ in range(N_PEERS):
         message_log = received_logs.get()
+        message_logs[message_log.peer_id] = message_log
         logs[message_log.peer_id] = [(m.sender, m.number) for m in message_log.messages]
 
     for peer_id, log in enumerate(logs):
@@ -55,6 +58,31 @@ def wait_for_logs_and_compare(received_logs, n_msgs):
                 unordered += 1
                 break
     print('Found ' + str(unordered) + ' unordered message rounds')
+    compare_replicas(message_logs)
+
+
+def count_divergent_results(message_logs, result_field):
+    results = {}
+    for message_log in message_logs:
+        for m in message_log.messages:
+            results.setdefault((m.sender, m.number), set()).add(getattr(m, result_field))
+    return sum(1 for values in results.values() if len(values) > 1), len(results)
+
+
+def compare_replicas(message_logs):
+    fifo_states = set(m.state_digest for m in message_logs)
+    fifo_divergent, n_commands = count_divergent_results(message_logs, 'result')
+    arrival_states = set(m.arrival_order_state_digest for m in message_logs)
+    arrival_divergent, _ = count_divergent_results(message_logs, 'arrival_order_result')
+    print('Replicated bank, FIFO delivery: ' + str(len(fifo_states)) + ' distinct final state(s) among ' +
+          str(N_PEERS) + ' replicas, ' + str(fifo_divergent) + ' of ' + str(n_commands) +
+          ' commands with divergent results')
+    print('Replicated bank, arrival order: ' + str(len(arrival_states)) + ' distinct final state(s) among ' +
+          str(N_PEERS) + ' replicas, ' + str(arrival_divergent) + ' of ' + str(n_commands) +
+          ' commands with divergent results')
+    print('Balances at replica 0:')
+    for balance in message_logs[0].balances:
+        print('  ' + balance.account + ': ' + format_cents(balance.cents))
 
 
 def main():

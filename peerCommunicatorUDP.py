@@ -10,6 +10,7 @@ from requests import get
 
 import MPComm_pb2
 import MPComm_pb2_grpc
+from bank import Bank, CommandGenerator, format_command
 from constMP import *
 from reliableMulticast import ReliableMulticast
 
@@ -20,7 +21,18 @@ comparison_server = MPComm_pb2_grpc.ComparisonServerStub(
 
 start_requests = queue.Queue()
 
-group_communication = ReliableMulticast(PEER_UDP_PORT, RETRANSMIT_TIMEOUT)
+bank = Bank()
+arrival_order_bank = Bank()
+arrival_order_results = {}
+
+
+def apply_on_arrival(sender, seq, content):
+    if isinstance(content, tuple):
+        number, command = content
+        arrival_order_results[(sender, seq)] = arrival_order_bank.apply(command)
+
+
+group_communication = ReliableMulticast(PEER_UDP_PORT, RETRANSMIT_TIMEOUT, apply_on_arrival)
 
 
 def get_public_ip():
@@ -63,15 +75,23 @@ def handle_messages(my_id, all_ready):
         elif content == 'STOP':
             stop_count += 1
         else:
-            print('Message ' + str(content) + ' from process ' + str(sender))
-            log_list.append((sender, content))
+            number, command = content
+            result = bank.apply(command)
+            print('Applied command ' + str(number) + ' from process ' + str(sender) + ': ' +
+                  format_command(command) + ' -> ' + result)
+            log_list.append(MPComm_pb2.LoggedMessage(
+                sender=sender, number=number, command=format_command(command), result=result,
+                arrival_order_result=arrival_order_results.pop((sender, seq))))
 
     with open('logfile' + str(my_id) + '.log', 'w') as log_file:
-        log_file.write(str(log_list))
+        log_file.write(str([(m.sender, m.number, m.command, m.result) for m in log_list]))
 
-    print('Sending the list of messages to the server for comparison...')
-    messages = [MPComm_pb2.LoggedMessage(sender=sender, number=number) for sender, number in log_list]
-    comparison_server.SendLog(MPComm_pb2.MessageLog(peer_id=my_id, messages=messages), wait_for_ready=True)
+    print('Sending the list of messages and the bank state to the server for comparison...')
+    balances = [MPComm_pb2.AccountBalance(account=account, cents=cents)
+                for account, cents in sorted(bank.balances.items())]
+    comparison_server.SendLog(MPComm_pb2.MessageLog(
+        peer_id=my_id, messages=log_list, state_digest=bank.digest(),
+        arrival_order_state_digest=arrival_order_bank.digest(), balances=balances), wait_for_ready=True)
 
 
 def main():
@@ -83,12 +103,15 @@ def main():
 
     ip_address = sys.argv[1] if len(sys.argv) > 1 else get_public_ip()
     register_with_group_manager(ip_address)
+    command_generator = None
     while True:
         print('Waiting for signal to start...')
         my_id, n_msgs = start_requests.get()
         print('I am up, and my ID is:', my_id)
         if n_msgs == 0:
             break
+        if command_generator is None:
+            command_generator = CommandGenerator(my_id)
 
         all_ready = threading.Event()
         threading.Thread(target=handle_messages, args=(my_id, all_ready)).start()
@@ -101,8 +124,9 @@ def main():
 
         for msg_number in range(n_msgs):
             time.sleep(random.randrange(10, 100) / 1000)
-            group_communication.multicast(my_id, peers, msg_number)
-            print('Sent message', msg_number)
+            command = command_generator.next_command()
+            group_communication.multicast(my_id, peers, (msg_number, command))
+            print('Sent command ' + str(msg_number) + ': ' + format_command(command))
 
         group_communication.multicast(my_id, peers, 'STOP')
 

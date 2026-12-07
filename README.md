@@ -1,9 +1,10 @@
-# MPComm - Parte 1
+# MPComm
 
-Trabalho de Sistemas Distribuídos, Parte 1: melhorias nos protocolos de comunicação do
-[MPComm](https://github.com/professorfabio/MPComm) do professor. Este repositório é uma cópia
-integral do original, com o histórico dele preservado, e as mudanças da Parte 1 estão nos commits
-seguintes.
+Trabalho de Sistemas Distribuídos sobre o [MPComm](https://github.com/professorfabio/MPComm) do
+professor. Este repositório é uma cópia integral do original, com o histórico dele preservado, e as
+mudanças estão nos commits seguintes. A Parte 1 melhorou os protocolos de comunicação, e a Parte 2 deu
+significado às mensagens: os peers passaram a manter um banco replicado, e cada mensagem é um comando
+sobre esse banco.
 
 Integrantes: Cauê Filipe de Siqueira Pereira e Caio Souza Coelho Gonzaga.
 
@@ -24,6 +25,9 @@ O sistema continua com os mesmos três programas do original:
   dá a largada a cada peer, recebe os logs de mensagens recebidas e compara.
 - `peerCommunicatorUDP.py`: peer. Espera a largada, troca handshakes com os outros peers, envia as
   mensagens por multicast, registra as que recebe e manda o log para o servidor de comparação.
+
+Desde a Parte 2, o peer usa dois módulos novos: `reliableMulticast.py`, com a comunicação em grupo
+confiável e FIFO, e `bank.py`, com a aplicação (ver [Parte 2](#parte-2-banco-replicado)).
 
 A tabela mostra cada interação antes e depois desta parte:
 
@@ -201,6 +205,179 @@ A ordem FIFO vale só por remetente: duas mensagens de remetentes diferentes ain
 ordens diferentes a peers diferentes. Garantir a mesma ordem para todos é ordenação total, que fica
 para a Parte 3.
 
+## Parte 2: banco replicado
+
+Até a Parte 1, as mensagens eram só números, sem significado. Na Parte 2 elas passaram a ser comandos de
+uma aplicação: os peers mantêm um **banco replicado**, e a ordem em que cada réplica aplica os comandos
+decide o saldo das contas.
+
+### A aplicação
+
+Cada peer é uma agência de um banco e guarda uma réplica completa dele, com o saldo de todas as contas de
+todas as agências. Cada agência é dona de três contas (`AG<id>-0`, `AG<id>-1` e `AG<id>-2`), e só ela
+emite comandos sobre essas contas. Todo comando é enviado por multicast a todas as réplicas, inclusive à
+da própria agência, e cada réplica aplica o comando quando a camada de comunicação o entrega. Assim
+qualquer agência consulta o saldo de qualquer conta na própria réplica, sem acessar a rede, e o histórico
+das contas de uma agência continua nas outras se ela cair.
+
+Os comandos são:
+
+| Comando | O que faz | Resultado |
+|---|---|---|
+| `OPEN conta` | abre a conta com saldo zero | `OK` ou `ERROR account exists` |
+| `DEPOSIT conta valor` | soma o valor ao saldo | `balance <saldo>` |
+| `WITHDRAW conta valor` | subtrai o valor, se houver saldo | `balance <saldo>` ou `DENIED insufficient funds` |
+| `INTEREST conta pct` | aplica juros: saldo × (100 + pct) / 100 | `balance <saldo>` |
+| `FEE conta valor` | cobra uma tarifa, sem deixar o saldo negativo | `balance <saldo>` |
+| `BALANCE conta` | consulta o saldo | `balance <saldo>` |
+
+Qualquer comando sobre uma conta que ainda não foi aberta resulta em `ERROR no such account`. Os valores
+são inteiros em centavos, e os juros usam divisão inteira, para que todas as réplicas façam exatamente a
+mesma conta.
+
+O experimento continua o mesmo do ponto de vista do servidor de comparação: ele pergunta quantas
+mensagens cada peer deve enviar e dá a largada. Cada peer então gera esse número de comandos aleatórios
+sobre as próprias contas (o primeiro é sempre a abertura de `AG<id>-0`, e as outras duas contas são
+abertas ao longo da rodada), com os mesmos intervalos aleatórios de 10 a 100 ms. Cada mensagem de dados
+passou a ser o par `(número, comando)`. O banco não é zerado entre rodadas, como um banco de verdade.
+
+A saída de cada peer mostra cada comando aplicado e o resultado, por exemplo:
+
+```
+Applied command 0 from process 0: OPEN AG0-0 -> OK
+Applied command 1 from process 0: DEPOSIT AG0-0 3800 -> balance 38.00
+Applied command 1 from process 3: BALANCE AG3-0 -> balance 0.00
+Applied command 5 from process 3: WITHDRAW AG3-0 3000 -> DENIED insufficient funds
+```
+
+### Por que a ordem é crítica
+
+Os comandos sobre uma mesma conta não comutam. Suponha que a conta `AG2-0` tem R$ 100,00 e a agência 2
+envia `DEPOSIT 5000` e depois `WITHDRAW 12000`:
+
+| Ordem aplicada | Depósito | Saque | Saldo final |
+|---|---|---|---|
+| a de envio | 150,00 | aceito | 30,00 |
+| invertida | 150,00 (depois do saque) | negado, só havia 100,00 | 150,00 |
+
+Com juros acontece o mesmo: depósito de R$ 50,00 seguido de 5% de juros sobre R$ 100,00 dá R$ 157,50;
+juros antes do depósito dá R$ 155,00. Se duas réplicas aplicarem os mesmos comandos em ordens diferentes,
+elas passam a discordar do saldo, e um saque pode ser aceito em uma réplica e negado em outra.
+
+Na rede emulada, isso acontece o tempo todo: com atraso variável de 40 ms e retransmissões, cada peer
+recebe centenas de mensagens adiantadas por rodada (as linhas `Holding back` na saída).
+
+### Por que a ordem FIFO basta aqui, e quando não bastaria
+
+Cada conta tem um único escritor, a agência dona dela. Comandos de agências diferentes mexem em contas
+diferentes e, por isso, comutam: aplicar um depósito em `AG0-0` antes ou depois de um saque em `AG3-1`
+leva ao mesmo estado. A única ordem que importa é a dos comandos de uma mesma agência, e é exatamente essa
+que a ordem FIFO da Parte 1b garante. Por isso todas as réplicas terminam com o mesmo estado, mesmo com a
+métrica `unordered message rounds` acima de zero (as réplicas recebem os comandos de agências diferentes
+intercalados de formas diferentes).
+
+O mesmo vale para as consultas: um `BALANCE` enviado pela agência dona é aplicado, em toda réplica, depois
+de todos os comandos anteriores dela, então todas as réplicas respondem o mesmo saldo.
+
+O limite está em operações que envolvem contas de agências diferentes, como uma transferência de
+`AG0-0` para `AG3-1`. O crédito em `AG3-1` viria da agência 0, enquanto os saques em `AG3-1` vêm da
+agência 3. Esses comandos não comutam e vêm de remetentes diferentes, então a ordem FIFO não os ordena:
+uma réplica poderia aplicar o crédito antes de um saque e outra depois, e o saque seria aceito em uma e
+negado na outra. Para isso seria preciso a ordem total, que é o tema da Parte 3. Por esse motivo a
+aplicação desta parte não tem transferências.
+
+### Como o resultado é verificado
+
+Cada peer mantém dois bancos:
+
+- o **banco de verdade**, que aplica os comandos na ordem em que a camada de multicast os entrega (ordem
+  FIFO por remetente);
+- um **banco sem a fila de espera**, que aplica cada comando no instante em que ele chega pela primeira
+  vez, já com retransmissão e descarte de repetições, mas sem esperar as mensagens que faltam. É o que
+  aconteceria sem a fila de espera da Parte 1b.
+
+No fim da rodada, o peer manda ao servidor de comparação, além do log, o resultado de cada comando nos
+dois bancos, um resumo (hash SHA-256) do estado final de cada banco e os saldos do banco de verdade. O
+servidor de comparação mostra, além das métricas da Parte 1:
+
+```
+Replicated bank, FIFO delivery: <n> distinct final state(s) among 6 replicas, <d> of <c> commands with divergent results
+Replicated bank, arrival order: <n> distinct final state(s) among 6 replicas, <d> of <c> commands with divergent results
+Balances at replica 0:
+  AG0-0: 76.66
+  ...
+```
+
+Um estado distinto só pode aparecer se alguma réplica aplicou comandos em outra ordem. Um comando com
+resultado divergente é um comando que não teve o mesmo resultado em todas as réplicas. Como o resultado
+inclui o saldo depois do comando, uma única inversão muda o resultado de todos os comandos seguintes
+daquela conta naquela réplica.
+
+### Melhorias na arquitetura
+
+O código do peer foi dividido em camadas:
+
+```mermaid
+flowchart TB
+    P["peerCommunicatorUDP.py<br/>largada, handshake e fim da rodada,<br/>geração dos comandos e envio do log"]
+    B["bank.py<br/>Bank (réplica e comandos) e CommandGenerator"]
+    M["reliableMulticast.py<br/>ReliableMulticast: sequência, ACK,<br/>retransmissão e fila FIFO"]
+    U["socket UDP"]
+    G["gRPC<br/>GroupManager, ComparisonServer, Peer"]
+    P --> B
+    P --> M
+    P --> G
+    M --> U
+```
+
+- `reliableMulticast.py`: a comunicação em grupo da Parte 1b, que estava espalhada em variáveis globais e
+  funções do peer, virou a classe `ReliableMulticast`, sem mudança de comportamento. O método `deliver`
+  agora devolve também o número de sequência, e a classe aceita uma função `on_arrival`, chamada na
+  primeira chegada de cada mensagem (é por ela que o banco sem a fila de espera é alimentado). O buffer de
+  recepção passou de 1024 para 4096 bytes, porque as mensagens agora carregam comandos. Na Parte 3, a
+  ordem total pode ser implementada nessa camada sem mexer no banco.
+- `bank.py`: a aplicação, sem nenhum código de rede. O `Bank` só sabe aplicar um comando e resumir o
+  próprio estado, e o `CommandGenerator` gera os comandos de uma agência.
+- `peerCommunicatorUDP.py`: só liga as duas camadas e conversa com os servidores por gRPC.
+- As chamadas gRPC do peer (`Register`, `ListPeers` e `SendLog`) e o `Start` do servidor de comparação
+  passaram a usar `wait_for_ready=True`. Em um teste da Parte 1 com 20% de perda, o primeiro `Register`
+  de um peer falhou com "No route to host" (a resolução de endereço ARP se perdeu na rede emulada), o peer
+  terminou com erro e o experimento ficou esperando para sempre. Com `wait_for_ready`, a chamada espera o
+  canal ficar disponível em vez de falhar na primeira tentativa.
+- O `MPComm.proto` ganhou os campos novos do log: em `LoggedMessage`, o comando e os dois resultados; em
+  `MessageLog`, os dois resumos de estado e a lista de saldos (`AccountBalance`).
+
+### Resultado da Parte 2
+
+Com `./run_local.sh` (6 peers, atraso de 50 ms com variação de 40 ms e 10% de perda) e 100 comandos por
+peer, o servidor de comparação mostrou:
+
+```
+Peer 0: 0 lost messages, 0 FIFO violations
+Peer 1: 0 lost messages, 0 FIFO violations
+Peer 2: 0 lost messages, 0 FIFO violations
+Peer 3: 0 lost messages, 0 FIFO violations
+Peer 4: 0 lost messages, 0 FIFO violations
+Peer 5: 0 lost messages, 0 FIFO violations
+Found 99 unordered message rounds
+Replicated bank, FIFO delivery: 1 distinct final state(s) among 6 replicas, 0 of 600 commands with divergent results
+Replicated bank, arrival order: 6 distinct final state(s) among 6 replicas, 537 of 600 commands with divergent results
+```
+
+Todos os testes:
+
+| Cenário | Comandos | Com ordem FIFO | Na ordem de chegada | Retransmissões por peer | Mensagens guardadas por peer |
+|---|---|---|---|---|---|
+| 10% de perda | 600 (100 por peer) | 1 estado, 0 divergentes | 6 estados, 537 divergentes | 106 a 135 | 212 a 315 |
+| 20% de perda, 1ª rodada | 300 (50 por peer) | 1 estado, 0 divergentes | 6 estados, 266 divergentes | 413 a 473 nas duas rodadas | 499 a 535 nas duas rodadas |
+| 20% de perda, 2ª rodada | 600 (100 por peer) | 1 estado, 0 divergentes | 6 estados, 584 divergentes | | |
+| 10% de perda | 6000 (1000 por peer) | 1 estado, 0 divergentes | 6 estados, 5947 divergentes | 1125 a 1220 | 2493 a 2638 |
+
+Em todos os testes, nenhuma mensagem se perdeu, não houve violação FIFO, todos os processos terminaram
+sozinhos e cada peer aplicou todos os comandos (900 nas duas rodadas do teste com 20%). Com a ordem FIFO,
+as seis réplicas terminaram sempre com o mesmo estado e responderam igual a todos os comandos. Sem a fila
+de espera, as seis réplicas terminaram com seis estados diferentes em todos os testes.
+
 ## Como executar
 
 Requer Python 3. Na raiz do repositório:
@@ -232,7 +409,7 @@ LOSS=20% DELAY=80ms JITTER=60ms ./run_local.sh
 ```
 
 O servidor de comparação roda no terminal e pede o número de mensagens. A saída de cada peer fica em
-`logs/peer-<IP>.out`, onde aparecem as linhas `Holding back` e `Retransmitting`.
+`logs/peer-<IP>.out`, onde aparecem as linhas `Holding back`, `Retransmitting` e `Applied command`.
 
 ### Em máquinas separadas
 
@@ -249,9 +426,9 @@ for outra:
 sudo tc qdisc add dev eth0 root netem loss 10%
 ```
 
-## Resultado
+## Resultado da Parte 1
 
-Com `./run_local.sh` (6 peers, atraso de 50 ms com variação de 40 ms e 10% de perda) e 100 mensagens
+Com o código da Parte 1 e `./run_local.sh` (6 peers, atraso de 50 ms com variação de 40 ms e 10% de perda) e 100 mensagens
 por peer, o servidor de comparação mostrou:
 
 ```
