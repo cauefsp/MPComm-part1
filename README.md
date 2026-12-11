@@ -623,6 +623,77 @@ O que os testes mostram:
   de pacotes, a espera média passou de 1 s. Até uma consulta paga esse custo, porque passa pelo multicast
   como os outros comandos. Um mecanismo mais leve, com menos trocas de mensagens, é o tema da Parte 4.
 
+## Demonstração da execução
+
+As imagens abaixo são a saída real de uma execução da versão final, com `./run_local.sh` (6 peers, atraso
+de 50 ms com variação de 40 ms e 10% de perda) e 100 comandos por peer. A saída de cada programa foi
+copiada do terminal e da pasta `logs/` e mostrada no formato de um terminal; as cores só destacam as
+linhas comentadas.
+
+### 1. O experimento visto pelo servidor de comparação
+
+![Saída do run_local.sh e do servidor de comparação](docs/img/01-execucao-servidor-comparacao.png)
+
+O script monta a rede emulada, sobe o gerenciador de grupo e os seis peers e espera os seis registros.
+Depois, o servidor de comparação pede o número de comandos (100), chama `Start` em cada peer e espera os
+seis logs. Quando todos chegam, ele mostra:
+
+- nenhuma mensagem perdida e nenhuma violação FIFO em nenhum peer (Partes 1b e 2);
+- `0 unordered message rounds` e `1 distinct delivery order(s)`: as seis réplicas entregaram os 600
+  comandos na mesma ordem (Parte 3);
+- na ordem total, as seis réplicas terminaram com o mesmo estado e deram o mesmo resultado a todos os
+  comandos;
+- na ordem FIFO, com os mesmos comandos, as seis réplicas terminaram com seis estados diferentes, por causa
+  das transferências entre agências;
+- os saldos finais da réplica 0, que são os mesmos nas outras cinco.
+
+Com `0`, o servidor de comparação encerra os peers e o gerenciador de grupo.
+
+### 2. O gerenciador de grupo
+
+![Saída do gerenciador de grupo](docs/img/02-gerenciador-de-grupo.png)
+
+Os seis peers se registram com `Register`. A lista é pedida oito vezes com `ListPeers`: uma vez por peer,
+no começo da rodada, e uma vez pelo servidor de comparação em cada uma das duas rodadas (100 comandos e o
+encerramento). O `Stop` encerra o gerenciador.
+
+### 3. Um peer no começo da rodada
+
+![Começo da saída do peer 10.0.0.11](docs/img/03-peer-inicio-da-rodada.png)
+
+O peer de IP 10.0.0.11 é o quarto da lista e por isso recebe o ID 3. Algumas coisas que aparecem aqui:
+
+- Antes mesmo da largada (`I am up`), a camada FIFO já recebe mensagens dos outros peers e guarda as que
+  chegaram adiantadas (`Holding back ... while waiting for 0`), porque a thread de recepção roda desde o
+  início do processo.
+- As linhas `Retransmitting` são pacotes sem confirmação depois de 0,3 s, reenviados por causa da perda de
+  10%.
+- Os `READY` são entregues na ordem total. Por isso os handshakes aparecem na ordem dos timestamps e dos
+  IDs (0, 1, 2, 3, 4...), e não na ordem em que os pacotes chegaram.
+
+### 4. A mesma ordem em duas réplicas
+
+![Primeiros comandos aplicados nas réplicas 10.0.0.15 e 10.0.0.13](docs/img/04-mesma-ordem-em-duas-replicas.png)
+
+Os doze primeiros comandos aplicados em duas réplicas diferentes, a do peer 0 (10.0.0.15) e a do peer 2
+(10.0.0.13), são iguais, linha por linha: mesmo comando, mesmo timestamp, mesmo resultado. Os comandos
+estão em ordem crescente de timestamp. Os dois comandos com timestamp 91 mostram o desempate pelo ID: o
+`OPEN AG2-0` do processo 2 vem antes da transferência do processo 3, nas duas réplicas.
+
+A transferência `TRANSFER AG3-1 AG1-2 500` resultou em `ERROR no such destination account` nas duas
+réplicas, porque, na ordem total, ela vem antes do `OPEN AG1-2`. Na ordem FIFO, uma réplica poderia receber
+o `OPEN` da agência 1 antes e aceitar a transferência, enquanto outra a recusaria.
+
+### 5. Transferências e fim da rodada
+
+![Transferências aplicadas e fim da rodada no peer 10.0.0.15](docs/img/05-transferencias-e-fim-da-rodada.png)
+
+As transferências aparecem com os três resultados possíveis: aceita (com o novo saldo da conta de origem),
+negada por falta de saldo e rejeitada porque a conta de destino ainda não foi aberta. No fim da rodada, o
+peer mostra a espera média entre a entrega FIFO e a entrega na ordem total (1046 ms nesta execução, por
+causa das retransmissões), manda o log ao servidor de comparação e termina sozinho quando recebe o `Start`
+com 0 comandos.
+
 ## Como executar
 
 Requer Python 3. Na raiz do repositório:
