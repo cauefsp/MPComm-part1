@@ -41,7 +41,7 @@ message LoggedMessage {
   int32 number = 2;
   string command = 3;
   string result = 4;
-  string arrival_order_result = 5;
+  string fifo_order_result = 5;
 }
 
 message AccountBalance {
@@ -53,6 +53,6 @@ message MessageLog {
   int32 peer_id = 1;
   repeated LoggedMessage messages = 2;
   string state_digest = 3;
-  string arrival_order_state_digest = 4;
+  string fifo_order_state_digest = 4;
   repeated AccountBalance balances = 5;
 }

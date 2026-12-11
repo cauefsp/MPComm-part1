@@ -2,9 +2,10 @@
 
 Trabalho de Sistemas Distribuídos sobre o [MPComm](https://github.com/professorfabio/MPComm) do
 professor. Este repositório é uma cópia integral do original, com o histórico dele preservado, e as
-mudanças estão nos commits seguintes. A Parte 1 melhorou os protocolos de comunicação, e a Parte 2 deu
-significado às mensagens: os peers passaram a manter um banco replicado, e cada mensagem é um comando
-sobre esse banco.
+mudanças estão nos commits seguintes. A Parte 1 melhorou os protocolos de comunicação, a Parte 2 deu
+significado às mensagens (os peers passaram a manter um banco replicado, e cada mensagem é um comando
+sobre esse banco) e a Parte 3 fez todas as réplicas aplicarem os comandos na mesma ordem, com multicast
+totalmente ordenado.
 
 Integrantes: Cauê Filipe de Siqueira Pereira e Caio Souza Coelho Gonzaga.
 
@@ -27,7 +28,8 @@ O sistema continua com os mesmos três programas do original:
   mensagens por multicast, registra as que recebe e manda o log para o servidor de comparação.
 
 Desde a Parte 2, o peer usa dois módulos novos: `reliableMulticast.py`, com a comunicação em grupo
-confiável e FIFO, e `bank.py`, com a aplicação (ver [Parte 2](#parte-2-banco-replicado)).
+confiável e FIFO, e `bank.py`, com a aplicação (ver [Parte 2](#parte-2-banco-replicado)). Na Parte 3
+entrou o `totalOrderMulticast.py`, com a ordem total (ver [Parte 3](#parte-3-ordem-total)).
 
 A tabela mostra cada interação antes e depois desta parte:
 
@@ -377,6 +379,153 @@ Em todos os testes, nenhuma mensagem se perdeu, não houve violação FIFO, todo
 sozinhos e cada peer aplicou todos os comandos (900 nas duas rodadas do teste com 20%). Com a ordem FIFO,
 as seis réplicas terminaram sempre com o mesmo estado e responderam igual a todos os comandos. Sem a fila
 de espera, as seis réplicas terminaram com seis estados diferentes em todos os testes.
+
+## Parte 3: ordem total
+
+Na Parte 2, a ordem FIFO bastava porque cada conta tinha um único escritor. Na Parte 3, os peers passaram
+a entregar as mensagens em **ordem total**: todas as réplicas aplicam todos os comandos na mesma ordem,
+seja qual for a agência que os enviou. O mecanismo de coordenação é o multicast totalmente ordenado com
+relógios lógicos de Lamport, do Cap. 5 do livro.
+
+### O algoritmo
+
+Cada peer mantém um relógio de Lamport, que é um contador inteiro:
+
+1. Antes de enviar qualquer mensagem, o peer incrementa o relógio e usa o valor como timestamp da
+   mensagem.
+2. Ao receber uma mensagem com timestamp t, o peer faz relógio = max(relógio, t) + 1.
+
+Para enviar um comando, o peer o envia por multicast a todos os peers, inclusive a si mesmo. Cada peer que
+recebe a mensagem a coloca em uma fila local ordenada por (timestamp, ID do remetente) e envia por
+multicast, a todos, um ACK dessa mensagem. Uma mensagem só é entregue à aplicação quando está no início
+da fila e já tem o ACK de todos os peers, incluindo o do próprio peer. Dois peers podem usar o mesmo
+timestamp, e por isso o ID do remetente desempata. Assim, a ordem por (timestamp, remetente) é a mesma em
+todas as réplicas.
+
+### Por que todas as réplicas entregam na mesma ordem
+
+O algoritmo supõe que as mensagens não se perdem e que as mensagens de um mesmo remetente chegam na ordem
+em que foram enviadas. É o que a camada da Parte 1b garante, então a ordem total foi construída em cima
+dela, sem mudar nada nela.
+
+Suponha que um peer entrega a mensagem m, de timestamp t. Ele já recebeu o ACK de m de cada peer q. Esse
+ACK foi enviado depois de q receber m, então tem timestamp maior que t, e tudo o que q enviar depois dele
+terá timestamp maior ainda. Uma mensagem de q com timestamp menor que t, portanto, foi enviada antes do ACK
+e, pela ordem FIFO, chegou antes dele. Quando os ACKs de todos os peers chegam, todas as mensagens com
+timestamp menor que t já estão na fila e saem dela antes de m. Isso vale em todos os peers, então todos
+entregam as mensagens na ordem crescente de (timestamp, remetente).
+
+### Exemplo
+
+O diagrama mostra só o que chega ao P1. A mensagem A, do P0, tem timestamp 5 e chega primeiro. A mensagem
+B, do P2, tem timestamp 3 e chega depois. Mesmo assim o P1 entrega B antes de A, como todos os outros
+peers. As mensagens e os ACKs também vão para os outros peers e para o próprio remetente, e o ACK que o P1
+manda a si mesmo conta entre os três.
+
+```mermaid
+sequenceDiagram
+    participant P0
+    participant P1
+    participant P2
+    P0->>P1: A, timestamp 5
+    Note over P1: fila: A(5)
+    P1-->>P0: ACK de A
+    P1-->>P2: ACK de A
+    P2->>P1: B, timestamp 3
+    Note over P1: fila: B(3), A(5)
+    P1-->>P0: ACK de B
+    P1-->>P2: ACK de B
+    P0-->>P1: ACK de B
+    P2-->>P1: ACK de B
+    Note over P1: B está no início e tem os 3 ACKs: entrega B
+    P0-->>P1: ACK de A
+    P2-->>P1: ACK de A
+    Note over P1: A está no início e tem os 3 ACKs: entrega A
+```
+
+A não pode receber todos os ACKs antes de B chegar ao P1. O ACK de A enviado pelo P2 tem timestamp maior
+que 5, então o P2 enviou B antes dele, e pela ordem FIFO B chega antes desse ACK.
+
+### Arquitetura
+
+A ordem total é uma camada nova entre o peer e a camada FIFO:
+
+```mermaid
+flowchart TB
+    P["peerCommunicatorUDP.py<br/>largada, handshake e fim da rodada,<br/>geração dos comandos e envio do log"]
+    B["bank.py<br/>Bank (réplica e comandos) e CommandGenerator"]
+    T["totalOrderMulticast.py<br/>TotalOrderMulticast: relógio de Lamport,<br/>fila por timestamp e ACKs"]
+    M["reliableMulticast.py<br/>ReliableMulticast: sequência, ACK,<br/>retransmissão e fila FIFO"]
+    U["socket UDP"]
+    G["gRPC<br/>GroupManager, ComparisonServer, Peer"]
+    P --> B
+    P --> T
+    T --> M
+    P --> G
+    M --> U
+```
+
+### Implementação
+
+- `TotalOrderMulticast` recebe um `ReliableMulticast` e envia por ele dois tipos de mensagem:
+  `('DATA', timestamp, conteúdo)` e `('ACK', timestamp, (timestamp da mensagem, remetente))`. O ACK da
+  ordem total é uma mensagem do grupo, enviada a todos. Ele é diferente do ACK da Parte 1b, que confirma um
+  pacote só para quem o enviou e não sobe para as camadas de cima. Cada mensagem é identificada por
+  (timestamp, remetente), um par que não se repete, já que o relógio de cada remetente só cresce.
+- A thread `receive_loop` lê as mensagens que a camada FIFO entrega e atualiza o relógio. Uma mensagem de
+  dados entra na fila, que é um heap ordenado por (timestamp, remetente), e o peer responde com o ACK dela.
+  Um ACK entra no conjunto de ACKs da mensagem a que se refere. Esse ACK pode chegar antes da própria
+  mensagem, quando vem de um terceiro peer que a recebeu primeiro. Depois de cada mensagem recebida, a
+  thread entrega, em ordem, as mensagens do início da fila que já têm os ACKs de todos.
+- O peer envia comandos pela thread principal, enquanto a thread de recepção envia os ACKs. O timestamp e
+  o número de sequência FIFO são atribuídos dentro do mesmo lock. Sem isso, uma thread poderia pegar o
+  timestamp 8 e a outra o 9 e a mensagem 9 ganhar o número de sequência menor. Os outros peers receberiam
+  as mensagens desse remetente fora da ordem dos timestamps, e o argumento acima deixaria de valer.
+- Para enviar ACKs, a camada precisa do ID do peer e da lista de peers, que só são conhecidos no primeiro
+  `Start`. Até lá, a thread de recepção espera (`join`). A camada FIFO continua recebendo e confirmando os
+  pacotes, que ficam na fila dela.
+- `READY`, comandos e `STOP` passam todos pela ordem total. Um peer só envia comandos depois de entregar
+  todos os `READY`, então todo comando tem timestamp maior que o de todos os `READY` e nenhum é entregue
+  antes do handshake terminar. O `STOP` é a última mensagem de cada peer na rodada, então, quando os
+  `N_PEERS` `STOP` foram entregues, todos os comandos da rodada também foram.
+- O banco de verdade agora aplica os comandos na ordem total. Para comparação, o banco na ordem de chegada
+  da Parte 2 deu lugar a um banco na ordem FIFO, que é a garantia da parte anterior. Esse banco aplica cada
+  comando quando a camada FIFO o entrega à camada de ordem total (a função `on_fifo_delivery`). Com isso,
+  a função `on_arrival` do `ReliableMulticast` saiu, e no `MPComm.proto` os campos `arrival_order_*`
+  viraram `fifo_order_*`.
+- Cada linha `Applied command` mostra o timestamp do comando. No fim da rodada, o peer mostra o tempo
+  médio entre a entrega FIFO de um comando e a entrega dele na ordem total.
+- O servidor de comparação mostra o número de ordens de entrega distintas entre as réplicas, comparando os
+  logs inteiros. A métrica original, `unordered message rounds`, só compara as primeiras posições dos logs
+  e não olha o último peer. As linhas do banco passaram a comparar a ordem total com a ordem FIFO.
+
+### Custo
+
+Com só a ordem FIFO, cada comando gera um multicast, ou seja, N pacotes. Com a ordem total, cada comando
+gera o multicast do comando e um multicast de ACK de cada peer: N + N² pacotes, 42 com 6 peers, sem contar
+as confirmações e retransmissões da Parte 1b.
+
+A espera também aumenta. Com 100 comandos por peer, o tempo médio entre a entrega FIFO de um comando e a
+entrega na ordem total foi de 102 a 104 ms sem perda e de 964 ms a 1,01 s com 10% de perda. Um comando só
+sai da fila com o ACK de todos os peers. Se um desses ACKs se perde, ou se perde qualquer mensagem enviada
+antes dele pelo mesmo peer, que segura o ACK na fila FIFO, o comando espera a retransmissão (0,3 s). No
+teste com 10% de perda, cada peer fez de 787 a 902 retransmissões, contra 101 a 129 no mesmo teste da
+Parte 1.
+
+### Resultado do mecanismo
+
+Com `./run_local.sh` (10% de perda) e 100 comandos por peer:
+
+```
+Found 0 unordered message rounds
+Found 1 distinct delivery order(s) among 6 replicas
+Replicated bank, total order delivery: 1 distinct final state(s) among 6 replicas, 0 of 600 commands with divergent results
+Replicated bank, FIFO delivery: 1 distinct final state(s) among 6 replicas, 0 of 600 commands with divergent results
+```
+
+As seis réplicas entregaram os 600 comandos exatamente na mesma ordem, o que não acontecia nas Partes 1 e
+2 (99 `unordered message rounds`). Com os comandos da Parte 2, a ordem FIFO também chega a um único
+estado, porque cada conta continua com um único escritor.
 
 ## Como executar
 

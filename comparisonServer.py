@@ -58,6 +58,8 @@ def wait_for_logs_and_compare(received_logs, n_msgs):
                 unordered += 1
                 break
     print('Found ' + str(unordered) + ' unordered message rounds')
+    distinct_orders = len(set(tuple(log) for log in logs))
+    print('Found ' + str(distinct_orders) + ' distinct delivery order(s) among ' + str(N_PEERS) + ' replicas')
     compare_replicas(message_logs)
 
 
@@ -70,15 +72,15 @@ def count_divergent_results(message_logs, result_field):
 
 
 def compare_replicas(message_logs):
-    fifo_states = set(m.state_digest for m in message_logs)
-    fifo_divergent, n_commands = count_divergent_results(message_logs, 'result')
-    arrival_states = set(m.arrival_order_state_digest for m in message_logs)
-    arrival_divergent, _ = count_divergent_results(message_logs, 'arrival_order_result')
-    print('Replicated bank, FIFO delivery: ' + str(len(fifo_states)) + ' distinct final state(s) among ' +
-          str(N_PEERS) + ' replicas, ' + str(fifo_divergent) + ' of ' + str(n_commands) +
-          ' commands with divergent results')
-    print('Replicated bank, arrival order: ' + str(len(arrival_states)) + ' distinct final state(s) among ' +
-          str(N_PEERS) + ' replicas, ' + str(arrival_divergent) + ' of ' + str(n_commands) +
+    total_order_states = set(m.state_digest for m in message_logs)
+    total_order_divergent, n_commands = count_divergent_results(message_logs, 'result')
+    fifo_order_states = set(m.fifo_order_state_digest for m in message_logs)
+    fifo_order_divergent, _ = count_divergent_results(message_logs, 'fifo_order_result')
+    print('Replicated bank, total order delivery: ' + str(len(total_order_states)) +
+          ' distinct final state(s) among ' + str(N_PEERS) + ' replicas, ' + str(total_order_divergent) +
+          ' of ' + str(n_commands) + ' commands with divergent results')
+    print('Replicated bank, FIFO delivery: ' + str(len(fifo_order_states)) + ' distinct final state(s) among ' +
+          str(N_PEERS) + ' replicas, ' + str(fifo_order_divergent) + ' of ' + str(n_commands) +
           ' commands with divergent results')
     print('Balances at replica 0:')
     for balance in message_logs[0].balances:

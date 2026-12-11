@@ -13,6 +13,7 @@ import MPComm_pb2_grpc
 from bank import Bank, CommandGenerator, format_command
 from constMP import *
 from reliableMulticast import ReliableMulticast
+from totalOrderMulticast import TotalOrderMulticast
 
 group_manager = MPComm_pb2_grpc.GroupManagerStub(
     grpc.insecure_channel(GROUPMNGR_ADDR + ':' + str(GROUPMNGR_PORT)))
@@ -22,17 +23,20 @@ comparison_server = MPComm_pb2_grpc.ComparisonServerStub(
 start_requests = queue.Queue()
 
 bank = Bank()
-arrival_order_bank = Bank()
-arrival_order_results = {}
+fifo_order_bank = Bank()
+fifo_order_results = {}
+fifo_delivery_times = {}
 
 
-def apply_on_arrival(sender, seq, content):
+def apply_in_fifo_order(sender, timestamp, content):
     if isinstance(content, tuple):
         number, command = content
-        arrival_order_results[(sender, seq)] = arrival_order_bank.apply(command)
+        fifo_order_results[(sender, timestamp)] = fifo_order_bank.apply(command)
+        fifo_delivery_times[(sender, timestamp)] = time.time()
 
 
-group_communication = ReliableMulticast(PEER_UDP_PORT, RETRANSMIT_TIMEOUT, apply_on_arrival)
+group_communication = TotalOrderMulticast(ReliableMulticast(PEER_UDP_PORT, RETRANSMIT_TIMEOUT),
+                                          apply_in_fifo_order)
 
 
 def get_public_ip():
@@ -64,8 +68,9 @@ def handle_messages(my_id, all_ready):
     ready_count = 0
     stop_count = 0
     log_list = []
+    total_order_wait = 0
     while stop_count < N_PEERS:
-        sender, seq, content = group_communication.deliver()
+        sender, timestamp, content = group_communication.deliver()
         if content == 'READY':
             ready_count += 1
             print('--- Handshake received:', sender)
@@ -77,21 +82,24 @@ def handle_messages(my_id, all_ready):
         else:
             number, command = content
             result = bank.apply(command)
-            print('Applied command ' + str(number) + ' from process ' + str(sender) + ': ' +
-                  format_command(command) + ' -> ' + result)
+            total_order_wait += time.time() - fifo_delivery_times.pop((sender, timestamp))
+            print('Applied command ' + str(number) + ' from process ' + str(sender) + ' with timestamp ' +
+                  str(timestamp) + ': ' + format_command(command) + ' -> ' + result)
             log_list.append(MPComm_pb2.LoggedMessage(
                 sender=sender, number=number, command=format_command(command), result=result,
-                arrival_order_result=arrival_order_results.pop((sender, seq))))
+                fifo_order_result=fifo_order_results.pop((sender, timestamp))))
 
     with open('logfile' + str(my_id) + '.log', 'w') as log_file:
         log_file.write(str([(m.sender, m.number, m.command, m.result) for m in log_list]))
+    print('Average wait between FIFO delivery and total order delivery: ' +
+          '{:.0f}'.format(1000 * total_order_wait / len(log_list)) + ' ms')
 
     print('Sending the list of messages and the bank state to the server for comparison...')
     balances = [MPComm_pb2.AccountBalance(account=account, cents=cents)
                 for account, cents in sorted(bank.balances.items())]
     comparison_server.SendLog(MPComm_pb2.MessageLog(
         peer_id=my_id, messages=log_list, state_digest=bank.digest(),
-        arrival_order_state_digest=arrival_order_bank.digest(), balances=balances), wait_for_ready=True)
+        fifo_order_state_digest=fifo_order_bank.digest(), balances=balances), wait_for_ready=True)
 
 
 def main():
@@ -112,12 +120,11 @@ def main():
             break
         if command_generator is None:
             command_generator = CommandGenerator(my_id)
+            group_communication.join(my_id, get_list_of_peers())
 
         all_ready = threading.Event()
         threading.Thread(target=handle_messages, args=(my_id, all_ready)).start()
-        peers = get_list_of_peers()
-        print('Sending handshake to', peers)
-        group_communication.multicast(my_id, peers, 'READY')
+        group_communication.multicast('READY')
         print('Main Thread: Sent all handshakes.')
 
         all_ready.wait()
@@ -125,10 +132,10 @@ def main():
         for msg_number in range(n_msgs):
             time.sleep(random.randrange(10, 100) / 1000)
             command = command_generator.next_command()
-            group_communication.multicast(my_id, peers, (msg_number, command))
+            group_communication.multicast((msg_number, command))
             print('Sent command ' + str(msg_number) + ': ' + format_command(command))
 
-        group_communication.multicast(my_id, peers, 'STOP')
+        group_communication.multicast('STOP')
 
     print('Terminating.')
     rpc_server.stop(1).wait()

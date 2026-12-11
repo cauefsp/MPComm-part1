@@ -6,10 +6,9 @@ from socket import socket, AF_INET, SOCK_DGRAM, SOL_SOCKET, SO_REUSEADDR
 
 
 class ReliableMulticast:
-    def __init__(self, port, retransmit_timeout, on_arrival=None):
+    def __init__(self, port, retransmit_timeout):
         self.port = port
         self.retransmit_timeout = retransmit_timeout
-        self.on_arrival = on_arrival
         self.socket = socket(AF_INET, SOCK_DGRAM)
         self.socket.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
         self.socket.bind(('0.0.0.0', port))
@@ -64,8 +63,6 @@ class ReliableMulticast:
             if seq < expected_seq or seq in held_back:
                 continue
 
-            if self.on_arrival:
-                self.on_arrival(sender, seq, content)
             held_back[seq] = content
             if seq > expected_seq:
                 print('Holding back message', seq, 'from process', sender, 'while waiting for', expected_seq)
