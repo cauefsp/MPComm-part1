@@ -527,6 +527,102 @@ As seis réplicas entregaram os 600 comandos exatamente na mesma ordem, o que n�
 2 (99 `unordered message rounds`). Com os comandos da Parte 2, a ordem FIFO também chega a um único
 estado, porque cada conta continua com um único escritor.
 
+### Transferências entre agências
+
+Com a ordem total, a aplicação ganhou o comando que faltava na Parte 2:
+
+| Comando | O que faz | Resultado |
+|---|---|---|
+| `TRANSFER origem destino valor` | tira o valor da conta de origem, que é da própria agência, e soma na conta de destino, de outra agência | `balance <saldo da origem>`, `DENIED insufficient funds` ou `ERROR no such destination account` |
+
+O `CommandGenerator` passou a receber o número de agências, e 15% dos comandos que ele gera são
+transferências de uma conta da agência para uma conta de outra agência, escolhida ao acaso. A conta de
+destino pode ainda não ter sido aberta pela agência dona dela, e nesse caso a transferência resulta em
+`ERROR no such destination account` e o valor fica na origem. Os outros comandos ficaram um pouco menos
+frequentes para abrir espaço para as transferências.
+
+Com a transferência, duas agências passam a escrever na mesma conta: a dona, com depósitos, saques, juros
+e tarifas, e a agência que transfere, com o crédito. Suponha que a conta `AG3-1` tem R$ 100,00, a agência
+0 transfere R$ 50,00 para ela e a agência 3 saca R$ 120,00 dela:
+
+| Ordem aplicada | Transferência | Saque | Saldo final de `AG3-1` |
+|---|---|---|---|
+| transferência antes | 150,00 | aceito | 30,00 |
+| saque antes | 150,00 (depois do saque) | negado, só havia 100,00 | 150,00 |
+
+Os dois comandos vêm de remetentes diferentes, então a ordem FIFO não define qual vem antes, e cada
+réplica pode aplicá-los em uma ordem. O mesmo vale para a abertura de uma conta e uma transferência para
+ela: se a transferência chega depois do `OPEN`, é aceita; se chega antes, resulta em erro. Com a ordem
+total, todas as réplicas aplicam esses comandos na mesma ordem.
+
+### Considerações sobre a garantia de consistência
+
+Os comandos do banco são determinísticos: o resultado depende só do comando e do estado da réplica. Os
+valores são inteiros em centavos, os juros usam divisão inteira e o `Bank` não consulta relógio nem
+números aleatórios. Todas as réplicas começam com o banco vazio, então, se todas aplicam a mesma sequência
+de comandos, passam pelos mesmos estados, dão o mesmo resultado a cada comando e terminam iguais. É a
+ideia da replicação de máquina de estados, e o que ela exige da comunicação é que todas as réplicas
+recebam os comandos na mesma sequência, que é o que a ordem total garante. A ordem FIFO garante só a
+ordem dos comandos de cada agência. Isso bastava enquanto cada conta tinha um único escritor e deixou de
+bastar com as transferências.
+
+Em termos do Cap. 7, o resultado é consistência sequencial. Todas as operações, inclusive as consultas
+(`BALANCE`), aparecem na mesma ordem para todas as réplicas, e essa ordem respeita a ordem em que cada
+agência enviou os seus comandos. Em um dado instante, uma réplica pode estar alguns comandos atrás de
+outra, porque cada uma tira um comando da fila quando recebe o último ACK dele, mas nenhuma aplica os
+comandos em outra ordem.
+
+#### Experimentos
+
+Para verificar, o sistema rodou com `./run_local.sh` (6 peers, atraso de 50 ms com variação de 40 ms)
+em quatro cenários. Em cada rodada, o servidor de comparação compara a réplica que aplica os comandos na
+ordem total, que é o banco de verdade, com uma réplica que aplica os mesmos comandos na ordem FIFO, que
+era a garantia da Parte 2. Com 10% de perda e 100 comandos por peer, a saída foi:
+
+```
+Peer 0: 0 lost messages, 0 FIFO violations
+...
+Peer 5: 0 lost messages, 0 FIFO violations
+Found 0 unordered message rounds
+Found 1 distinct delivery order(s) among 6 replicas
+Replicated bank, total order delivery: 1 distinct final state(s) among 6 replicas, 0 of 600 commands with divergent results
+Replicated bank, FIFO delivery: 6 distinct final state(s) among 6 replicas, 415 of 600 commands with divergent results
+```
+
+Todos os testes:
+
+| Cenário | Comandos | Ordens de entrega distintas | Ordem total | Ordem FIFO | Espera média pela ordem total | Retransmissões por peer |
+|---|---|---|---|---|---|---|
+| sem perda | 600 (100 por peer) | 1 | 1 estado, 0 divergentes | 6 estados, 131 divergentes | 102 a 104 ms | 0 |
+| 10% de perda | 600 (100 por peer) | 1 | 1 estado, 0 divergentes | 6 estados, 415 divergentes | 916 ms a 1,02 s | 790 a 858 |
+| 20% de perda, 1ª rodada | 300 (50 por peer) | 1 | 1 estado, 0 divergentes | 6 estados, 130 divergentes | 1,31 a 1,49 s | 3009 a 3186 nas duas rodadas |
+| 20% de perda, 2ª rodada | 600 (100 por peer) | 1 | 1 estado, 0 divergentes | 6 estados, 583 divergentes | 1,32 a 1,56 s | |
+| 10% de perda | 6000 (1000 por peer) | 1 | 1 estado, 0 divergentes | 6 estados, 5784 divergentes | 1,07 a 1,13 s | 8106 a 8356 |
+
+O que os testes mostram:
+
+- Em todos os testes, as seis réplicas entregaram os comandos exatamente na mesma ordem, e o banco na
+  ordem total terminou com um único estado, sem nenhum comando com resultado divergente. Nenhuma mensagem
+  se perdeu, não houve violação FIFO e todos os processos terminaram sozinhos.
+- Na ordem FIFO, as seis réplicas terminaram com seis estados diferentes em todos os testes, até sem
+  perda de pacotes. A variação do atraso já basta para que comandos de agências diferentes cheguem em
+  ordens diferentes a cada réplica.
+- No teste com 10% de perda e 100 comandos por peer, houve 80 transferências: 55 aceitas, 20 negadas por
+  falta de saldo e 5 para contas ainda não abertas, com o mesmo resultado nas seis réplicas.
+- O número de comandos divergentes na ordem FIFO é alto porque o resultado de um comando inclui o saldo
+  depois dele. Basta uma inversão para mudar o resultado de todos os comandos seguintes daquela conta
+  naquela réplica.
+
+#### Limites do mecanismo
+
+- Uma mensagem só é entregue com o ACK de todos os peers. Se um peer cai ou perde a conexão, o ACK dele
+  nunca chega e nenhum peer entrega mais nada. O mecanismo garante a consistência, mas não a
+  disponibilidade. O grupo também é fixo (`N_PEERS`), e não há como um peer entrar ou sair no meio do
+  experimento.
+- O custo é alto: N + N² pacotes por comando, e cada comando espera o ACK do peer mais lento. Com perda
+  de pacotes, a espera média passou de 1 s. Até uma consulta paga esse custo, porque passa pelo multicast
+  como os outros comandos. Um mecanismo mais leve, com menos trocas de mensagens, é o tema da Parte 4.
+
 ## Como executar
 
 Requer Python 3. Na raiz do repositório:

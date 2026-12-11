@@ -119,7 +119,7 @@ def main():
         if n_msgs == 0:
             break
         if command_generator is None:
-            command_generator = CommandGenerator(my_id)
+            command_generator = CommandGenerator(my_id, N_PEERS)
             group_communication.join(my_id, get_list_of_peers())
 
         all_ready = threading.Event()

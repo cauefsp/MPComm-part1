@@ -35,6 +35,14 @@ class Bank:
             if self.balances[account] < command[2]:
                 return 'DENIED insufficient funds'
             self.balances[account] -= command[2]
+        elif operation == 'TRANSFER':
+            destination, amount = command[2], command[3]
+            if destination not in self.balances:
+                return 'ERROR no such destination account'
+            if self.balances[account] < amount:
+                return 'DENIED insufficient funds'
+            self.balances[account] -= amount
+            self.balances[destination] += amount
         elif operation == 'INTEREST':
             self.balances[account] = self.balances[account] * (100 + command[2]) // 100
         elif operation == 'FEE':
@@ -46,8 +54,9 @@ class Bank:
 
 
 class CommandGenerator:
-    def __init__(self, branch):
+    def __init__(self, branch, n_branches):
         self.branch = branch
+        self.n_branches = n_branches
         self.opened = 0
 
     def next_command(self):
@@ -56,12 +65,18 @@ class CommandGenerator:
             return ('OPEN', account_name(self.branch, self.opened - 1))
         account = account_name(self.branch, random.randrange(self.opened))
         draw = random.random()
-        if draw < 0.35:
+        if draw < 0.30:
             return ('DEPOSIT', account, random.randrange(1, 50) * 100)
-        if draw < 0.65:
+        if draw < 0.55:
             return ('WITHDRAW', account, random.randrange(1, 50) * 100)
-        if draw < 0.75:
+        if draw < 0.70:
+            return ('TRANSFER', account, self.account_of_another_branch(), random.randrange(1, 50) * 100)
+        if draw < 0.78:
             return ('INTEREST', account, random.choice([1, 2, 5]))
-        if draw < 0.82:
+        if draw < 0.85:
             return ('FEE', account, random.choice([250, 500]))
         return ('BALANCE', account)
+
+    def account_of_another_branch(self):
+        branch = random.choice([b for b in range(self.n_branches) if b != self.branch])
+        return account_name(branch, random.randrange(ACCOUNTS_PER_BRANCH))
